@@ -234,6 +234,30 @@ main { position: relative; z-index: 1; padding: 0 22px 80px; max-width: 1080px; 
   border-radius: 4px; padding: 6px 11px; margin: 4px 0 12px;
 }
 
+/* 源 A 登录失效横幅：搜索页顶部主动提醒，避免「搜不到」被误当成没资源 */
+.aexpire {
+  display: flex; align-items: center; gap: 12px;
+  font-size: 14px; line-height: 1.5;
+  background: rgba(255, 95, 109, .07);
+  border: 1px solid rgba(255, 95, 109, .35);
+  border-left: 3px solid var(--danger);
+  border-radius: 8px; padding: 10px 14px; margin: 0 0 14px;
+}
+.aexpire-ico { font-size: 18px; flex: 0 0 auto; }
+.aexpire-text { flex: 1 1 auto; min-width: 0; }
+.aexpire-text b { display: block; color: #ff9098; }
+.aexpire-text small { display: block; color: var(--muted); margin-top: 2px; }
+.aexpire .btn { flex: 0 0 auto; }
+.aexpire-x {
+  flex: 0 0 auto; background: none; border: 0; color: var(--dim);
+  font-size: 15px; cursor: pointer; padding: 2px 6px;
+}
+.aexpire-x:hover { color: var(--text); }
+@media (max-width: 600px) {
+  .aexpire { flex-wrap: wrap; gap: 8px; }
+  .aexpire-text { flex-basis: 100%; }
+}
+
 /* 结果列表 */
 .list { display: flex; flex-direction: column; gap: 8px; }
 .item {

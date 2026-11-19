@@ -26,6 +26,7 @@ const state = {
   tmdbTitle: '', // 选中的 TMDB 条目对应的剧名，用来发现「用户改了剧名但没重选条目」
   tmdbType: 'tv', // 选中的 TMDB 条目类型：'tv' 剧集 / 'movie' 电影
   tmdbConfigured: false,
+  aExpireDismissed: false, // 本次会话里用户主动关掉过登录失效横幅，就不再反复弹
 };
 
 /* ---------------- 基础工具 ---------------- */
@@ -300,6 +301,32 @@ function showState(show, msg = '', spinning = true) {
   if (!show) return;
   $('stateSpin').hidden = !spinning;
   $('stateMsg').innerHTML = msg;
+}
+
+/**
+ * 源 A 登录态提醒：打开面板时主动问一次站点，token 存着但已失效就在搜索页顶部挂横幅。
+ * 只在「存过 token 但站点不认」时提示；从没登录过的人不该被骚扰。
+ * 用户点关闭后本次会话不再弹（state.aExpireDismissed），重新登录成功会重置。
+ */
+async function checkAStatus({ fresh = true } = {}) {
+  const s = state.sources;
+  if (!s?.a) return; // 资源库 A 没接入，没必要自检
+  try {
+    const st = await api(`/api/a/status${fresh ? '?fresh=1' : ''}`);
+    if (!st.hasToken || st.valid) {
+      $('aExpireBanner').hidden = true;
+      return;
+    }
+    if (state.aExpireDismissed) return;
+    const expired = st.reason === 'expired';
+    $('aExpireTitle').textContent = expired ? '资源库 A 登录已失效' : '资源库 A 账号校验异常';
+    $('aExpireDesc').textContent = expired
+      ? '登录状态过期后，站点不再下发种子 / 磁力明细，可能搜不到资源。重新登录即可恢复。'
+      : `站点账号校验没通过${st.message ? `（${st.message}）` : ''}，点重新登录再试一次。`;
+    $('aExpireBanner').hidden = false;
+  } catch {
+    // 自检失败不打扰用户：站点临时抖动不该弹提醒，交给真正搜索时的报错去说明
+  }
 }
 
 async function doSearch() {
@@ -734,6 +761,15 @@ function closeALogin() {
   aLoginBack = null;
 }
 
+// 搜索页顶部的登录失效横幅：重登 / 本次会话关闭
+$('aExpireLogin')?.addEventListener('click', () => openALogin(() => {
+  if (state.keyword) doSearch();
+}));
+$('aExpireClose')?.addEventListener('click', () => {
+  state.aExpireDismissed = true;
+  $('aExpireBanner').hidden = true;
+});
+
 async function doALogin() {
   const username = $('aLoginUser').value.trim();
   const password = $('aLoginPass').value;
@@ -750,7 +786,11 @@ async function doALogin() {
     toast(`已登录 ${who}${r.user?.vip ? '（会员）' : ''}，正在刷新资源`);
     const back = aLoginBack;
     closeALogin();
+    // 登录成功：撤销「本次会话已关闭横幅」的标记，并立即重查一次把横幅收起来
+    state.aExpireDismissed = false;
+    $('aExpireBanner').hidden = true;
     loadSettingsView();
+    checkAStatus();
     if (back) back();
   } catch (e) {
     $('aLoginNote').textContent = e.message || '登录失败';
@@ -2731,6 +2771,7 @@ $('subList').addEventListener('click', async (e) => {
   loadDirs();
   loadTasks();
   loadHot();
+  checkAStatus(); // 打开面板就确认一次源 A 登录态，失效则顶部提醒
 
   const q = new URLSearchParams(location.search).get('q');
   if (q) {

@@ -154,7 +154,20 @@ export function parseEpisodes(name) {
     }
   }
 
-  // 6) 文件名兜底：01.mkv / 第01话.mp4 / 21 - xxx.mkv
+  // 6) 文件名开头就是集号：18.2160p.HD国语中字无水印[最新电影www.dyg7.com].mkv
+  //    这类名字尾部常带站点域名的数字（dyg7 里的 7），若不先认开头，
+  //    会被下面的兜底从尾巴上抓成第 7 集——两集都记到第 7 集头上，还看不出来。
+  //    只在前面所有规则都没命中时执行，保证「第18集 / S01E18 / [18]」优先级更高。
+  if (!episodes.size) {
+    const lead = s.match(/^\s*(\d{1,4})\s*(?:[.\-_、:]\s*|$)/);
+    if (lead) {
+      const n = Number(lead[1]);
+      // 年份（2026）和编码器/分辨率（H265、1080）不算集号
+      if (!NOT_EPISODE.has(n) && !(n >= 1900 && n <= 2099)) add(n);
+    }
+  }
+
+  // 7) 文件名兜底：01.mkv / 第01话.mp4 / 21 - xxx.mkv
   if (!episodes.size) {
     const file = s.match(/(?:^|[^0-9])(\d{1,4})\s*(?:[.、\-_]\s*[^.、\-_\s]{0,40})?\.(?:mkv|mp4|avi|rmvb|ts|mov|flv|wmv)$/i);
     // 兜底没有「第…集」这种上下文，1080/264 这类数字多半是规格而不是集号

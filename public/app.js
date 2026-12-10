@@ -148,18 +148,158 @@ function switchView(v) {
   if (v === 'sub') loadSubs();
   if (v === 'settings') loadSettingsView();
   if (location.hash !== `#${v}`) history.replaceState(null, '', `#${v}`);
-  if (v === 'search') $('kw').focus();
+  if (v === 'search') {
+    // 切页顺带聚焦时不弹历史，免得一进来就盖住热播；用户自己点搜索框才弹
+    state.histSkipFocus = true;
+    $('kw').focus();
+  }
 }
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
 
 /* ---------------- 搜索 ---------------- */
 const kwEl = $('kw');
 
+/* ---- 搜索历史（只存在这台设备的浏览器里，不上传 NAS） ---- */
+const HIST_KEY = 'nasdl.searchHistory';
+const HIST_MAX = 20;
+let histList = [];   // 存储里的完整历史
+let histShown = [];  // 下拉当前展示的那几条（和 DOM 的 data-i 对应）
+let histIndex = -1;  // 键盘高亮到第几条
+
+function histLoad() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
+    histList = Array.isArray(raw)
+      ? raw.filter((x) => typeof x === 'string' && x.trim()).slice(0, HIST_MAX)
+      : [];
+  } catch {
+    histList = [];
+  }
+}
+
+function histSave() {
+  try {
+    localStorage.setItem(HIST_KEY, JSON.stringify(histList));
+  } catch {
+    /* 隐私模式或配额满，忽略即可，不影响搜索 */
+  }
+}
+
+function histAdd(kw) {
+  const v = String(kw || '').trim();
+  if (!v) return;
+  // 边打边搜会产出「十」「十万」这类半截词：新词若是某条旧词的延伸，就把旧词替换掉，
+  // 最终一条记录只留最完整的那个词。
+  histList = [v, ...histList.filter((x) => x !== v && !v.startsWith(x))].slice(0, HIST_MAX);
+  histSave();
+}
+
+function histRemove(kw) {
+  histList = histList.filter((x) => x !== kw);
+  histSave();
+}
+
+function histClose() {
+  $('kwHist').hidden = true;
+  histIndex = -1;
+}
+
+/** 把命中的那一段用 <mark> 标出来，其余部分原样转义 */
+function histHl(text, kw) {
+  if (!kw) return esc(text);
+  const i = text.toLowerCase().indexOf(kw.toLowerCase());
+  if (i < 0) return esc(text);
+  return esc(text.slice(0, i))
+    + `<mark>${esc(text.slice(i, i + kw.length))}</mark>`
+    + esc(text.slice(i + kw.length));
+}
+
+function histRender() {
+  const kw = kwEl.value.trim();
+  const list = kw
+    ? histList.filter((x) => x.toLowerCase().includes(kw.toLowerCase()))
+    : histList;
+  if (!list.length) {
+    histClose();
+    return;
+  }
+  histShown = list;
+  histIndex = -1;
+  const box = $('kwHist');
+  box.innerHTML = list
+    .map((x, i) => `<div class="kw-item" data-i="${i}" role="option">
+        <span class="kw-txt">${histHl(x, kw)}</span>
+        <button class="kw-del" data-i="${i}" type="button" title="删除这条记录">×</button>
+      </div>`)
+    .join('')
+    + `<div class="kw-foot">
+        <span>${kw ? `匹配到 ${list.length} 条` : `最近搜索 ${list.length} 条`}</span>
+        <button class="kw-clear" type="button">清空历史</button>
+      </div>`;
+  box.hidden = false;
+}
+
+/** 选中一条历史：填进输入框并立刻搜索 */
+function histPick(kw) {
+  kwEl.value = kw;
+  $('btnClear').hidden = false;
+  histClose();
+  clearTimeout(state.searchTimer);
+  doSearch();
+}
+
+$('kwHist').addEventListener('mousedown', (e) => {
+  // 不让点下拉时输入框失焦，否则下拉会先被 blur 关掉、点不到
+  e.preventDefault();
+});
+
+$('kwHist').addEventListener('click', (e) => {
+  const del = e.target.closest('.kw-del');
+  if (del) {
+    const kw = histShown[Number(del.dataset.i)];
+    if (kw) {
+      histRemove(kw);
+      histRender();
+      if ($('kwHist').hidden) kwEl.focus();
+    }
+    kwEl.focus();
+    return;
+  }
+  if (e.target.closest('.kw-clear')) {
+    histList = [];
+    histSave();
+    histClose();
+    kwEl.focus();
+    return;
+  }
+  const item = e.target.closest('.kw-item');
+  if (item) {
+    const kw = histShown[Number(item.dataset.i)];
+    if (kw) histPick(kw);
+  }
+});
+
+// 点搜索框以外的地方收起；如果已经打了字却没搜（有匹配历史时自动搜被暂停了），
+// 这就在离开前补一次，别让用户白打一遍
+document.addEventListener('pointerdown', (e) => {
+  if ($('kwHist').hidden || $('searchWrap').contains(e.target)) return;
+  histClose();
+  const v = kwEl.value.trim();
+  if (v && v !== state.keyword) doSearch();
+});
+
 // 在任务页点搜索框时自动回到搜索页，避免看起来「点了没反应」
 const backToSearch = () => {
   if (state.view !== 'search' && !$('searchWrap').hidden) switchView('search');
 };
-kwEl.addEventListener('focus', backToSearch);
+kwEl.addEventListener('focus', () => {
+  backToSearch();
+  if (state.histSkipFocus) {
+    state.histSkipFocus = false;
+    return;
+  }
+  histRender();
+});
 kwEl.addEventListener('pointerdown', backToSearch);
 $('searchWrap').addEventListener('click', () => {
   if (state.view !== 'search') switchView('search');
@@ -177,17 +317,47 @@ kwEl.addEventListener('input', () => {
     $('resultbar').hidden = true;
     $('notebar').hidden = true;
     showState(false);
+    histRender(); // 清空后把全部历史放出来
     return;
   }
+  // 有能匹配上的历史时优先给下拉，先别自动搜——否则下拉刚弹出就被结果页顶掉
+  if (histList.some((x) => x.toLowerCase().includes(v.toLowerCase()))) {
+    histRender();
+    return;
+  }
+  histClose();
   state.searchTimer = setTimeout(doSearch, 520);
 });
 
 kwEl.addEventListener('keydown', (e) => {
+  const histOpen = !$('kwHist').hidden;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!histOpen || !histShown.length) return;
+    e.preventDefault();
+    const n = histShown.length;
+    histIndex = e.key === 'ArrowDown'
+      ? (histIndex + 1) % n
+      : (histIndex - 1 + n) % n;
+    const items = [...$('kwHist').querySelectorAll('.kw-item')];
+    items.forEach((el, i) => el.classList.toggle('on', i === histIndex));
+    items[histIndex]?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
   if (e.key === 'Enter') {
     clearTimeout(state.searchTimer);
+    if (histOpen && histIndex >= 0 && histShown[histIndex]) {
+      histPick(histShown[histIndex]);
+      return;
+    }
+    histClose();
     doSearch();
   }
   if (e.key === 'Escape') {
+    // 下拉开着时先只收下拉，别把用户打的字一起清掉
+    if (histOpen) {
+      histClose();
+      return;
+    }
     kwEl.value = '';
     kwEl.dispatchEvent(new Event('input'));
   }
@@ -333,6 +503,8 @@ async function doSearch() {
   const kw = kwEl.value.trim();
   if (!kw) return;
   state.keyword = kw;
+  histAdd(kw);
+  histClose();
   showHero(false);
   $('resultbar').hidden = false;
   $('notebar').hidden = true;
@@ -2158,7 +2330,7 @@ $('btnLogout').onclick = async () => {
 };
 
 /* ---------------- 版本与检测更新 ---------------- */
-let currentVersion = '1.2.39';
+let currentVersion = '1.2.40';
 
 function setVersion(v) {
   if (!v) return;
@@ -2780,6 +2952,7 @@ $('subList').addEventListener('click', async (e) => {
 
 /* ---------------- 启动 ---------------- */
 (async function init() {
+  histLoad(); // 先把本机搜索历史读出来，后面 focus 才不会弹空
   try {
     const data = await api('/api/meta');
     setVersion(data.version);
@@ -2812,7 +2985,10 @@ $('subList').addEventListener('click', async (e) => {
     if (h === 'settings' && hp) {
       document.querySelector(`#settingsNav .snav[data-panel="${hp}"]`)?.click();
     }
-  } else kwEl.focus();
+  } else {
+    state.histSkipFocus = true; // 首次进来自动聚焦不弹历史
+    kwEl.focus();
+  }
 
   setInterval(() => {
     if (!document.hidden) loadTasks();

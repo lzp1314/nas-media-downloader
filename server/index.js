@@ -72,7 +72,7 @@ import { listTorrentFiles, readCachedTorrent, saveTorrentFile } from './sources/
 import { classifyLink, detectEpisode, isVideo } from './lib/media.js';
 import { createJob, getJob } from './lib/jobs.js';
 import { getHot } from './sources/hot.js';
-import { searchIndex, startIndexSync, indexStatus, loadIndex } from './indexer.js';
+import { searchIndex, startIndexSync, indexStatus, loadIndex, maybeAutoSync } from './indexer.js';
 import { currentEngine, engineByName, engineMode, routeFor, qbitReady, aria2Engine, qbitEngine } from './engine/index.js';
 import { listSubs, addSub, updateSub, removeSub, getSub, patchSub } from './subscribe/store.js';
 import { runCheck, startScheduler, subStats } from './subscribe/runner.js';
@@ -1246,9 +1246,31 @@ function listenDual(onReady) {
   attempt('');
 }
 
+/**
+ * 资源库 B 的自动同步：每 5 分钟看一次「到点没有」。
+ *
+ * 不用短周期直接跑爬虫——一轮本身要几分钟，靠 b.lastSync 判断到期更稳，
+ * 也不会因为进程重启就漏掉。到期判定与运行互斥都在 maybeAutoSync 里面。
+ */
+function startIndexAutoSync() {
+  const tick = () => {
+    try {
+      maybeAutoSync();
+    } catch (err) {
+      console.warn('[indexer] 自动同步检查失败：', err?.message || err);
+    }
+  };
+  // 启动 3 分钟后再看第一次，避开启动时的站点探测与首轮订阅检查
+  const first = setTimeout(tick, 3 * 60 * 1000);
+  if (typeof first.unref === 'function') first.unref();
+  const timer = setInterval(tick, 5 * 60 * 1000);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
 listenDual(() => {
   console.log(`[media-downloader] listening on :${PORT} (${server.address()?.family || 'IPv4'})`);
   startScheduler();
+  startIndexAutoSync();
   console.log(`[media-downloader] config: ${CONFIG_DIR}`);
   for (const r of allowedRoots()) {
     const ok = fs.existsSync(r);

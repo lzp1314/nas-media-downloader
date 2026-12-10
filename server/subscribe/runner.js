@@ -533,6 +533,12 @@ export async function runCheckTv(sub) {
       } catch {
         /* 取不到清单就整包下，交给引擎自己的默认行为 */
       }
+      // 整季包必须能精确挑出这一集才准下。挑不出来（元数据没拿到、清单里认不出集号）
+      // 就放弃本集——否则会把三十集、几十 GB 整个拖下来，还把已有的集重复下一遍。
+      if (src.isPack && !selectFile) {
+        notes.push(`第 ${ep} 集：站点上只有整季包，但拿不到种子文件清单，先不下，下轮再试`);
+        continue;
+      }
       try {
         const args = torrentB64
           ? { torrent: torrentB64, dir, selectFile }
@@ -575,7 +581,13 @@ export async function runCheckTv(sub) {
       // 那是「用户手填」字段，写进去就等于以后永远压着站点和 TMDB，一条脏值能锁死整条订阅。
     });
     if (wasDone) pushLog(sub, `检测到缺集，订阅已自动恢复检查：${msg}`);
-    if (notes.length) pushLog(sub, notes.slice(0, 3).join('；'));
+    if (notes.length) {
+      // 磁力源那几家连不上是常态，日志位置又有限，别让它把真正的原因
+      // （第 N 集为什么没下）挤出去——这类说明永远优先显示。
+      const keyNotes = notes.filter((n) => !/^磁力源[：:]/.test(n));
+      const noisy = notes.filter((n) => /^磁力源[：:]/.test(n));
+      pushLog(sub, [...keyNotes, ...noisy].slice(0, 4).join('；'));
+    }
 
     return {
       ok: true,

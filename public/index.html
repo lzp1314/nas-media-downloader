@@ -23,7 +23,7 @@
     </span>
     <span class="name">NAS<span>影视下载器</span></span>
   </a>
-  <button class="ver" id="verBadge" title="查看版本与检测更新">v1.2.37</button>
+  <button class="ver" id="verBadge" title="查看版本与检测更新">v1.2.38</button>
 
   <div class="search" id="searchWrap">
     <svg class="sicon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
@@ -204,7 +204,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h3>版本与更新</h3><span class="pill" id="verPill">v1.2.37</span></div>
+            <div class="card-head"><h3>版本与更新</h3><span class="pill" id="verPill">v1.2.38</span></div>
             <p class="desc">镜像由仓库自动构建。检测到新版本后，在 NAS 的 compose 目录执行一条命令即可更新，配置与任务都会保留。</p>
             <div class="status" id="verStatus"></div>
             <div class="field"><label></label><button class="btn sm" id="btnCheckUpdate2">检测更新</button></div>
@@ -280,11 +280,24 @@
 
             <div class="sub-sec">
               <div class="sub-head"><h4>资源库 B · 本地片库</h4><span class="pill" id="idxPill">未同步</span></div>
-              <p class="desc">站内实时搜索优先，本地索引用于站点抖动时兜底。第一次同步要几分钟，之后每隔几天点一次增量更新。</p>
+              <p class="desc">站内实时搜索优先，本地索引用于站点抖动时兜底。「开始同步」是全量重建；下面的自动同步只爬每类前几页抓新增，对站点压力很小。</p>
               <div class="field">
                 <label>每类页数</label>
                 <input id="indexPages" type="number" min="1" max="400" value="40" class="w110" />
                 <button class="btn sm" id="btnSync">开始同步</button>
+              </div>
+              <div class="field">
+                <label>自动同步</label>
+                <select id="autoSyncHours" class="w140">
+                  <option value="0">关闭</option>
+                  <option value="12">每 12 小时</option>
+                  <option value="18">每 18 小时</option>
+                  <option value="24">每 24 小时</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>每次每类页数</label>
+                <input id="autoSyncPages" type="number" min="1" max="40" value="5" class="w110" />
               </div>
               <div class="status" id="syncProgress"></div>
             </div>
@@ -584,7 +597,7 @@
 <div class="modal" id="verModal" hidden>
   <div class="dialog ver-dialog">
     <h3>版本与更新</h3>
-    <div class="ver-now">当前版本 <b id="verNow">v1.2.37</b></div>
+    <div class="ver-now">当前版本 <b id="verNow">v1.2.38</b></div>
     <div class="status" id="verPopStatus">点「检测更新」查看仓库里有没有新版本。</div>
     <div class="ver-cmd" id="verCmd" hidden>
       <small>在 NAS 的 compose 目录执行：</small>

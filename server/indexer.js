@@ -253,3 +253,26 @@ export function startIndexSync({ pages } = {}) {
   });
   return { started: true, status: { ...indexStatus(), running: true, current: status.current || '准备中…' } };
 }
+
+/**
+ * 到点自动同步一次（由 60 秒调度器轮询）。
+ *
+ * 只爬每类前 autoSyncPages 页：分类页按最新收录倒序，新片永远在最前面，
+ * 所以抓新增不需要把 560 页全扫——那样既慢又容易被站点风控。
+ * 全量重建仍由用户手动点「开始同步」。
+ *
+ * @returns {{started:boolean, reason?:string, status?:object}}
+ */
+export function maybeAutoSync() {
+  const cfg = loadSettings().b;
+  const hours = Number(cfg.autoSyncHours) || 0;
+  if (hours <= 0) return { started: false, reason: 'off' };
+  if (status.running) return { started: false, reason: 'running' };
+  if (!siteStatus().b.configured) return { started: false, reason: 'not-configured' };
+  loadIndex();
+  const last = Number(cfg.lastSync) || 0;
+  if (last && Date.now() - last < hours * 3600 * 1000) return { started: false, reason: 'not-due' };
+  const pages = Math.max(1, Number(cfg.autoSyncPages) || 5);
+  console.log(`[indexer] 自动同步开始（每类 ${pages} 页，间隔 ${hours} 小时）`);
+  return startIndexSync({ pages });
+}

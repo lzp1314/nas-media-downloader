@@ -129,6 +129,9 @@ function defaults() {
       pagesPerCategory: 40,
       lastSync: 0,
       count: 0,
+      /** 自动同步间隔（小时），0 = 关闭；自动同步只爬每类前 autoSyncPages 页抓新增 */
+      autoSyncHours: 24,
+      autoSyncPages: 5,
     },
     /** 豆瓣：只做元数据（总集数/别名），Cookie 与用户 id 都留空则完全不用 */
     douban: {
@@ -267,6 +270,17 @@ function normalize(s) {
     dailyLimit: Math.min(48, Math.max(1, Number(sub.dailyLimit) || 36)),
   };
   s.douban = { cookie: String(s.douban?.cookie || ''), uid: String(s.douban?.uid || '').replace(/\D/g, '') };
+  // 资源库 B：自动同步只接受「关 / 12 / 18 / 24 小时」，页数收敛到安全区间，
+  // 免得界面塞进一个怪值后每 1 分钟爬几百页把站点惹毛
+  const b = s.b || {};
+  s.b = {
+    enabled: b.enabled !== false,
+    pagesPerCategory: Math.min(400, Math.max(1, Number(b.pagesPerCategory) || 40)),
+    lastSync: Number(b.lastSync) || 0,
+    count: Number(b.count) || 0,
+    autoSyncHours: [0, 12, 18, 24].includes(Number(b.autoSyncHours)) ? Number(b.autoSyncHours) : 24,
+    autoSyncPages: Math.min(40, Math.max(1, Number(b.autoSyncPages) || 5)),
+  };
   // 密钥两端可能有换行/空格（从网页上复制很容易带上），不剪掉的话请求头会直接非法
   s.tmdb = {
     token: String(s.tmdb?.token || '').trim(),
@@ -416,6 +430,8 @@ export function publicSettings() {
       pagesPerCategory: s.b.pagesPerCategory,
       lastSync: s.b.lastSync,
       count: s.b.count,
+      autoSyncHours: s.b.autoSyncHours,
+      autoSyncPages: s.b.autoSyncPages,
       configured: sites.b.configured,
     },
     qbit: {

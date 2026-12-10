@@ -166,19 +166,20 @@ function cachedDetail(cand) {
   return p;
 }
 
-/** 从源 A 的详情里挑出「明确包含这一集」的磁力/种子条目 */
-async function magnetFromDetail(cand, episode, notes, preferred = 0) {
-  const detail = await cachedDetail(cand);
-  const groups = Array.isArray(detail?.groups) ? detail.groups : [];
-  const hits = [];
-  for (const g of groups) {
+/**
+ * 从详情分组里挑出候选，分成两类：
+ *   exact —— 名字里能读出集号，且正好包含这一集（最优）
+ *   packs —— 名字里一个集号都读不出来、且没被「全N集」排除的整包（兜底）
+ * 读得出集号但不含这一集的（比如 [第1集]）两类都不进，那是别的集。
+ */
+export function collectDetailHits(groups, episode, { allowPack = false } = {}) {
+  const exact = [];
+  const packs = [];
+  for (const g of groups || []) {
     for (const it of g.items || []) {
       if (it.kind !== 'magnet' && it.kind !== 'torrent' && it.kind !== 'seed') continue;
       const ep = parseEpisodes(it.name);
-      // 必须有明确的集号，且包含要的这一集。读不出集号的一律不要——
-      // 那多半是整季包，拿来单集用会把已有的集重复下一遍。
-      if (!ep.episodes.includes(episode)) continue;
-      hits.push({
+      const hit = {
         magnet: it.magnet || '',
         torrentUrl: it.torrentUrl || it.down || '',
         name: it.name || '',
@@ -186,9 +187,31 @@ async function magnetFromDetail(cand, episode, notes, preferred = 0) {
         quality: ep.quality || qualityRank(it.name),
         seedId: it.seedId || '',
         needVip: Boolean(it.needVip),
-      });
+      };
+      if (ep.episodes.includes(episode)) {
+        exact.push(hit);
+        continue;
+      }
+      if (allowPack && !ep.episodes.length && (!ep.upTo || episode <= ep.upTo)) {
+        packs.push({ ...hit, isPack: true });
+      }
     }
   }
+  return { exact, packs };
+}
+
+/**
+ * 从详情里挑出「明确包含这一集」的磁力/种子条目。
+ *
+ * allowPack：名字里一个集号都读不出来的整包（「全30集」「S01.1080p」这种）也收，
+ * 打上 isPack 标记，交给下游按种子文件清单裁剪出要的集。只在单集候选一个都
+ * 没有时才由调用方打开——单集永远优先，整包只是补不上时的退路。
+ */
+async function magnetFromDetail(cand, episode, notes, preferred = 0, { allowPack = false } = {}) {
+  const detail = await cachedDetail(cand);
+  const groups = Array.isArray(detail?.groups) ? detail.groups : [];
+  const { exact, packs } = collectDetailHits(groups, episode, { allowPack });
+  const hits = exact.length ? exact : packs;
   if (!hits.length) {
     if (detail?.needLogin) notes.push('详情里有种子但站点不给明细：需要登录资源库 A 账号');
     return null;
@@ -211,11 +234,16 @@ async function fromPacks(packs, episode, notes, preferred) {
     if (!cand.id || !cand.source) continue;
     if (cand.source !== 'a' && cand.source !== 'b') continue;
     try {
-      const hit = await magnetFromDetail(cand, episode, notes, preferred);
+      // 整包在这里是允许的：只有「读不出集号的整季包」才进这个池子，
+      // 单集候选已经在上一步找过了。
+      const hit = await magnetFromDetail(cand, episode, notes, preferred, { allowPack: true });
       if (!hit) continue;
+      // 单集候选优先于整包：整包要额外拉文件清单、还得裁剪，能不用就不用
       const better = !best
-        || Number(hit.needVip) < Number(best.hit.needVip)
-        || (Number(hit.needVip) === Number(best.hit.needVip) && byQuality(hit, best.hit, preferred) < 0);
+        || Number(Boolean(hit.isPack)) < Number(Boolean(best.hit.isPack))
+        || (Number(Boolean(hit.isPack)) === Number(Boolean(best.hit.isPack))
+          && (Number(hit.needVip) < Number(best.hit.needVip)
+            || (Number(hit.needVip) === Number(best.hit.needVip) && byQuality(hit, best.hit, preferred) < 0)));
       if (better) best = { hit, source: cand.source };
     } catch (err) {
       notes.push(`展开「${String(cand.title).slice(0, 20)}」的详情失败：${String(err.message || err).slice(0, 50)}`);
@@ -239,9 +267,10 @@ export async function findSourceForEpisode(sub, index, episode, { notes = [], pa
   const strict = Boolean(sub.strictQuality);
   const meets = (q) => !strict || (Number(q) || 0) >= preferred;
 
+  // isPack=true 表示这是整季包，下游必须先拿到种子文件清单再裁剪，否则会整包下
   const use = (hit, source) => (hit.magnet
-    ? { magnet: hit.magnet, name: hit.name, hash: hit.hash || hashOf(hit.magnet), quality: hit.quality, source }
-    : { torrentUrl: hit.torrentUrl, name: hit.name, quality: hit.quality, source });
+    ? { magnet: hit.magnet, name: hit.name, hash: hit.hash || hashOf(hit.magnet), quality: hit.quality, source, isPack: Boolean(hit.isPack) }
+    : { torrentUrl: hit.torrentUrl, name: hit.name, quality: hit.quality, source, isPack: Boolean(hit.isPack) });
 
   const cands = [...(index.get(episode) || [])].sort((a, b) => byQuality(a, b, preferred));
 

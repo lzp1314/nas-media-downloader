@@ -1692,6 +1692,9 @@ async function loadSettingsView() {
     }
 
     $('indexPages').value = s.b.pagesPerCategory || 40;
+    // 0 = 关闭；后端只接受 0/12/18/24，这里直接落到 select 上
+    if ($('autoSyncHours')) $('autoSyncHours').value = String(s.b.autoSyncHours ?? 24);
+    if ($('autoSyncPages')) $('autoSyncPages').value = s.b.autoSyncPages || 5;
     renderDouban(s);
     renderTmdb(s);
     renderIndexLine(data.index);
@@ -1755,6 +1758,28 @@ $('btnSync').addEventListener('click', async () => {
     pollIndex();
   } catch (err) {
     btn.disabled = false;
+    toast(err.message, true);
+  }
+});
+
+// 自动同步设置：改完立刻保存，不用再点「保存」；下一轮调度自己按新值走
+$('autoSyncHours').addEventListener('change', async (e) => {
+  const hours = Number(e.target.value) || 0;
+  try {
+    await api('/api/settings', { method: 'POST', body: JSON.stringify({ b: { autoSyncHours: hours } }) });
+    toast(hours ? `已开启自动同步：每 ${hours} 小时一次` : '已关闭自动同步');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$('autoSyncPages').addEventListener('change', async (e) => {
+  const pages = Math.max(1, Math.min(40, Number(e.target.value) || 5));
+  e.target.value = pages;
+  try {
+    await api('/api/settings', { method: 'POST', body: JSON.stringify({ b: { autoSyncPages: pages } }) });
+    toast(`自动同步每次爬每类前 ${pages} 页`);
+  } catch (err) {
     toast(err.message, true);
   }
 });
@@ -2133,7 +2158,7 @@ $('btnLogout').onclick = async () => {
 };
 
 /* ---------------- 版本与检测更新 ---------------- */
-let currentVersion = '1.2.35';
+let currentVersion = '1.2.38';
 
 function setVersion(v) {
   if (!v) return;

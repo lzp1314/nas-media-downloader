@@ -74,11 +74,50 @@ async function magnetFromTorrentUrl(url, { source } = {}) {
   return { magnet: meta.magnet, hash: meta.hash };
 }
 
+/**
+ * 归档前的最后一道关：本地文件够了 ≠ 下载完了。
+ *
+ * 1) 引擎里能按种子 hash 找到对应任务 → 看进度，没满就是还在下；
+ * 2) 引擎里找不到（aria2 换了 gid、任务被手动删掉、引擎没配）→ 退回比总字节数，
+ *    这一轮比上一轮大就说明还在长。
+ * 两条都不成立才认为「真的下完了」。
+ *
+ * 状态为 error 的任务不算「还在下」：那是下载失败，需要人处理，
+ * 算成 busy 会让订阅每半小时空转一次、永远不归档。
+ */
+const RUNNING_STATES = new Set(['downloading', 'queued', 'paused']);
+
+async function downloadBusy(sub, sent, have) {
+  const hashes = new Set(
+    Object.values(sent || {})
+      .filter((v) => v && v.state !== 'failed' && v.hash)
+      .map((v) => String(v.hash).toLowerCase()),
+  );
+  if (hashes.size) {
+    try {
+      const route = routeFor('torrent');
+      const list = await route.engine.list();
+      const mine = (list?.tasks || []).filter((t) =>
+        hashes.has(String(t.hash || t.id || '').toLowerCase()),
+      );
+      if (mine.length) {
+        return mine.some((t) => RUNNING_STATES.has(t.status) && (Number(t.progress) || 0) < 99.9);
+      }
+    } catch {
+      /* 引擎查不到就落到字节数判断，引擎临时故障不该把归档彻底卡死 */
+    }
+  }
+  const prev = Number(sub.bytesSig) || 0;
+  const now = Number(have?.bytes) || 0;
+  if (now !== prev) patchSub(sub.id, { bytesSig: now });
+  // 这一轮比上一轮大 = 还在写；相等 = 停在同一个数上，视为下完/停止
+  return prev > 0 && now > prev;
+}
+
 function backoffMinutes(base, fails) {
   const step = Math.min(6, Math.max(0, fails));
   return Math.min(360, base * 2 ** step);
 }
-
 /** 1=周一 … 7=周日（JS 的 getDay() 里 0 是周日，这里换成人话口径） */
 export function weekdayOf(ts = Date.now()) {
   return new Date(ts).getDay() || 7;
@@ -367,6 +406,25 @@ export async function runCheckTv(sub) {
       );
     }
 
+    // 本地已经有这一集的文件了（哪怕还在下），之前那条「下发失败」就过时了。
+    // 不清掉的话卡片会显示「齐全 + N 集下发失败」这种自相矛盾的状态：
+    // 一集常用的失败记录来自「同一条磁力第二次取种子被站点限流」，
+    // 而它其实已经被同批另一个任务顺带带下来了。
+    const sentAll = { ...sub.sent };
+    let clearedFail = 0;
+    for (const [k, v] of Object.entries(sentAll)) {
+      const ep = Number(k);
+      if (Number.isInteger(ep) && v?.state === 'failed' && have.episodes.includes(ep)) {
+        delete sentAll[k];
+        clearedFail += 1;
+      }
+    }
+    if (clearedFail) {
+      // 单独写一条日志，不塞进 notes：notes 一行最多 4 条，
+      // 这个一次性说明不该把「第 N 集为什么没下」这类关键原因挤掉
+      pushLog(sub, `本地已有 ${clearedFail} 集的文件，之前那条「下发失败」旧记录已清`);
+    }
+
     // TMDB 元数据：只用来补「总集数」和「下一集播出日」。
     // 拿不到就按站点/本地的老路走，绝不能因为它把整次检查搞挂。
     let tm = sub.tmdbMeta || null;
@@ -421,7 +479,7 @@ export async function runCheckTv(sub) {
       return { ok: false, message: msg, downloaded: 0, summary: { have: have.episodes.length, to: 0 } };
     }
 
-    const missing = missingEpisodes({ have: have.episodes, sent: sub.sent, from: sub.startEpisode, to });
+    const missing = missingEpisodes({ have: have.episodes, sent: sentAll, from: sub.startEpisode, to });
     if (!missing.length) {
       // 「齐全」= 该下发的都下发了。归档另行判定：必须真的看见本地文件覆盖目标区间，
       // 且连续两轮都成立——文件长到 30MB 就会被扫到，下载途中的半成品不能算完成。
@@ -432,9 +490,14 @@ export async function runCheckTv(sub) {
       const streak = nextStreak(sub, sig);
       const dayPatch = autoDay ? { updateDays: [autoDay], updateDay: autoDay } : {};
 
-      if (sig && streak >= DONE_STREAK) {
+      // 「文件长到 30MB 就被扫到」只能说明文件存在，不能说明下完了。
+      // 归档前再问一次引擎：对应任务还在下就继续等——归档后要睡 30 天才复查，
+      // 半成品被当成完成是最难发现的一类错。
+      const busy = sig ? await downloadBusy(sub, sentAll, have) : false;
+
+      if (sig && streak >= DONE_STREAK && !busy) {
         // 归档时清掉区间内的历史下发失败：文件已经在磁盘上了，橙色警告不该一直挂着
-        const sent = { ...(sub.sent || {}) };
+        const sent = { ...sentAll };
         for (const [k, v] of Object.entries(sent)) {
           const ep = Number(k);
           if (Number.isInteger(ep) && ep >= plan.from && ep <= plan.to && v?.state === 'failed') delete sent[k];
@@ -454,10 +517,16 @@ export async function runCheckTv(sub) {
         return { ok: true, message: msg, downloaded: 0, summary: { have: have.episodes.length, to, missing: 0, done: true } };
       }
 
-      const why = !plan.eligible ? plan.reason : (!plan.complete ? '部分文件还没落盘' : '');
+      const why = busy
+        ? '下载还在进行，等文件真正落盘再归档'
+        : !plan.eligible
+          ? plan.reason
+          : !plan.complete
+            ? '部分文件还没落盘'
+            : '';
       const msg = why ? `${base}；${why}` : base;
-      // 等第二次确认时别按常规低频睡 6 小时：文件已经在磁盘上了，半小时内给结果
-      const waitConfirm = Boolean(sig) && streak < DONE_STREAK;
+      // 等第二次确认、或等下载下完时别按常规低频睡 6 小时：半小时内给结果
+      const waitConfirm = Boolean(sig) && (streak < DONE_STREAK || busy);
       const delayMin = waitConfirm
         ? Math.min(30, Math.max(10, Number(cfg.updateIntervalMinutes) || 30))
         : nextDelay(after, cfg);
@@ -481,7 +550,11 @@ export async function runCheckTv(sub) {
     const limit = Math.max(1, Math.min(Math.max(Number(cfg.maxPerRun) || 3, perNight), missing.length));
     const batch = missing.slice(0, limit);
     let downloaded = 0;
-    const sent = { ...sub.sent };
+    const sent = { ...sentAll };
+    // 同一轮里好几集常常共用同一条磁力/种子（整季包）。29 取过种子，30 就不该再去
+    // 站点取第二遍——短时间连发最容易被限流，第二次失败还会把这一集误记成「下发失败」。
+    const seedCache = new Map();
+    const infoCache = new Map();
 
     for (const ep of batch) {
       if (dailyUsed() >= (cfg.dailyLimit || 36)) {
@@ -504,7 +577,12 @@ export async function runCheckTv(sub) {
       let hash = src.hash || '';
       if (!magnet && src.torrentUrl) {
         try {
-          const m = await magnetFromTorrentUrl(src.torrentUrl, { source: src.source });
+          const seedKey = String(src.torrentUrl);
+          let m = seedCache.get(seedKey);
+          if (!m) {
+            m = await magnetFromTorrentUrl(src.torrentUrl, { source: src.source });
+            seedCache.set(seedKey, m);
+          }
           magnet = m.magnet;
           hash = m.hash;
         } catch (err) {
@@ -522,7 +600,14 @@ export async function runCheckTv(sub) {
       let selectFile = '';
       let torrentB64 = '';
       try {
-        const info = await listTorrentFiles(magnet);
+        // 同一条磁力这一轮只拉一次文件清单：整包拉元数据要几十秒，30 集连拉几十遍
+        // 既慢又容易超时，还会被站点当成爬虫。
+        const infoKey = String(magnet || hash);
+        let info = infoCache.get(infoKey);
+        if (!info) {
+          info = await listTorrentFiles(magnet);
+          infoCache.set(infoKey, info);
+        }
         const files = info.files || [];
         selectFile = pickFileIndexes(files, [...want]);
         // aria2 加磁力时还没元数据，select-file 会失效；有落盘种子就改走 addTorrent

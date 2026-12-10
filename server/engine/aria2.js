@@ -157,6 +157,9 @@ class Aria2Engine {
       const done = Number(st.completedLength) || 0;
       return {
         id: st.gid,
+        // 种子任务的 info hash：订阅要靠它判断「这一集的任务是不是还在下」。
+        // aria2 的 gid 每次添加都变，只有 infoHash 能和订阅里存的 hash 对上。
+        hash: String(st.bittorrent?.info?.hash || '').toLowerCase(),
         engine: 'aria2',
         name: nameOf(st),
         dir: st.dir || '',

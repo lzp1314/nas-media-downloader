@@ -185,6 +185,10 @@ export function normalize(raw) {
     lastResult: str(raw.lastResult, 300),
     nextCheckAt: num(raw.nextCheckAt),
     failCount: num(raw.failCount),
+    // 上一轮扫盘得到的文件总字节数。判断「下载是不是还在进行」用：
+    // 引擎里查不到对应任务时，就靠「总字节数这一轮比上一轮大」来认定还在下，
+    // 避免把下到一半的文件当成下完直接归档。
+    bytesSig: num(raw.bytesSig),
     sent: cleanSent,
     log: Array.isArray(raw.log)
       ? raw.log

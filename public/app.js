@@ -2330,7 +2330,7 @@ $('btnLogout').onclick = async () => {
 };
 
 /* ---------------- 版本与检测更新 ---------------- */
-let currentVersion = '1.2.40';
+let currentVersion = '1.2.41';
 
 function setVersion(v) {
   if (!v) return;

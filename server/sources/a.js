@@ -187,7 +187,11 @@ export class SourceA {
       page: Number(payload.page || page) || page,
       items: list.map((it) => ({
         source: 'a',
-        id: String(it.id),
+        // 详情接口（getVideoDetail）只认 idcode：列表里的自增 id 传过去会回
+        // 「影视资料不存在或已被删除」。idcode 是稳定编号（与豆瓣 id 一致），
+        // 站点没给 idcode 时才退回 id，兼容老接口 / 老站点。
+        id: String(it.idcode || it.id),
+        dbId: String(it.id ?? ''),
         title: it.title || '',
         image: it.image || '',
         year: it.years || '',
@@ -197,7 +201,7 @@ export class SourceA {
         desc: it.otitle || it.alias || '',
         episodes: it.episodes && it.episodes !== '0' ? `${it.episodes} 集` : '',
         type: Number(it.type) === 1 ? 'movie' : 'tv',
-        link: it.idcode ? `${base}/mv/${it.id}` : '',
+        link: it.idcode ? `${base}/mv/${it.idcode}` : '',
       })),
     };
   }
@@ -226,6 +230,8 @@ export class SourceA {
 
   /** 详情：只返回种子 / 磁力资源，未登录时列表为空但会给出提示 */
   async detail(id) {
+    // 这里的 id 必须是 idcode：站点详情接口按 idcode 匹配，
+    // 传列表里的自增 id 会回「影视资料不存在或已被删除」。
     const json = await this.request('getVideoDetail', { params: { id } });
     if (!json.success) {
       const err = new Error(json.message || '获取详情失败');
@@ -239,13 +245,13 @@ export class SourceA {
     const seedGot = groups.filter((g) => g.items.some((x) => x.kind === 'magnet' || x.kind === 'torrent')).length;
     // 站点声明有种子但一条明细都没给：补一次兜底，仍为空则由前端说明原因
     if (!seedGot && seedCount > 0) {
-      const extra = await this.seedFallback(d.id || id, d.idcode);
+      const extra = await this.seedFallback(d.idcode || d.id || id, d.idcode);
       if (extra.length) groups = [...extra, ...groups];
     }
 
     return {
       source: 'a',
-      id: String(d.id || id),
+      id: String(d.idcode || d.id || id),
       title: d.title || '',
       image: d.image || '',
       year: d.years || '',

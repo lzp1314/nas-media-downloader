@@ -414,6 +414,137 @@ async function proxyRequest(url, opts, proxy) {
 }
 
 /**
+ * 记下「必须用 TLS 1.2 才能握手」的主机：命中后直接走 1.2，不再每回都先撞一次墙。
+ * 有些片源站点会直接掐断 TLS 1.3 连接（表现为 ECONNRESET），浏览器能自动降级，fetch 不会。
+ */
+const TLS12_HOSTS = new Set();
+
+function hostOfUrl(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/** fetch 报出的错误码是否值得换 TLS 1.2 再试：握手被重置 / 协议不兼容 / 握手超时 */
+function shouldRetryTls12(code, message) {
+  const c = String(code || '').toUpperCase();
+  if (['ECONNRESET', 'ECONNABORTED', 'EPROTO', 'ETIMEDOUT'].includes(c)) return true;
+  if (/^(ERR_SSL|ERR_TLS)/.test(c)) return true;
+  return /TLS|SSL|handshake/i.test(String(message || ''));
+}
+
+/** 把 node http 请求的错误统一成带 code 的 Error，便于上层按码判断 */
+function nodeReqError(e, fallback) {
+  const code = String(e?.code || '').trim();
+  const msg = code ? `${e.message || fallback}（${code}）` : (e?.message || fallback);
+  return errWith(msg, code || undefined);
+}
+
+/**
+ * 用 Node 原生 https 模块发请求，握手强制 TLS 1.2（含重定向、Cookie、超时、二进制）。
+ * 只在 fetch 被对端掐断时作为回退路径使用，正常站点仍走 fetch（TLS 1.3）。
+ */
+function tls12Request(url, opts = {}) {
+  const {
+    method = 'GET',
+    headers = {},
+    body,
+    jar,
+    timeout = 25000,
+    redirect = 'follow',
+    binary = false,
+  } = opts;
+
+  const baseHeaders = { ...headers };
+  if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
+    baseHeaders['Accept-Encoding'] = 'identity';
+  }
+  const agent = new https.Agent({ minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', keepAlive: false, maxSockets: 1 });
+  let current = url;
+  let curMethod = method;
+  let curBody = body;
+
+  const run = async () => {
+    for (let hop = 0; hop <= 5; hop += 1) {
+      const u = new URL(current);
+      const isHttps = u.protocol === 'https:';
+      const hdrs = { ...baseHeaders };
+      if (jar) {
+        const cookie = jar.get(current);
+        if (cookie) hdrs.Cookie = cookie;
+      }
+      const hasBody = curBody !== undefined && curBody !== null;
+      if (hasBody && !Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-length')) {
+        hdrs['Content-Length'] = Buffer.isBuffer(curBody) ? curBody.length : Buffer.byteLength(String(curBody));
+      }
+
+      const res = await new Promise((resolve, reject) => {
+        const lib = isHttps ? https : http;
+        let req;
+        try {
+          req = lib.request({
+            protocol: u.protocol,
+            hostname: u.hostname,
+            port: u.port || (isHttps ? 443 : 80),
+            path: `${u.pathname}${u.search}`,
+            method: curMethod,
+            headers: hdrs,
+            ...(isHttps ? { agent, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' } : {}),
+          }, (r) => {
+            const chunks = [];
+            r.on('data', (c) => chunks.push(c));
+            r.on('end', () => resolve({ status: r.statusCode || 0, headers: r.headers, body: Buffer.concat(chunks) }));
+            r.on('error', (e) => reject(nodeReqError(e, '读取响应失败')));
+          });
+        } catch (e) {
+          reject(nodeReqError(e, '请求构造失败'));
+          return;
+        }
+        req.setTimeout(timeout, () => {
+          req.destroy(errWith(`请求超时（${Math.round(timeout / 1000)} 秒）`, 'ETIMEDOUT'));
+        });
+        req.on('error', (e) => reject(nodeReqError(e, '请求失败')));
+        if (hasBody) req.write(curBody);
+        req.end();
+      });
+
+      if (jar) {
+        const setCookies = res.headers['set-cookie'];
+        if (setCookies) jar.capture(current, Array.isArray(setCookies) ? setCookies : [setCookies]);
+      }
+
+      const isRedirect = [301, 302, 303, 307, 308].includes(res.status);
+      if (redirect === 'follow' && isRedirect && res.headers.location) {
+        const next = new URL(res.headers.location, current).toString();
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && curMethod !== 'GET' && curMethod !== 'HEAD')) {
+          curMethod = 'GET';
+          curBody = undefined;
+          for (const k of Object.keys(baseHeaders)) {
+            if (k.toLowerCase() === 'content-type' || k.toLowerCase() === 'content-length') delete baseHeaders[k];
+          }
+        }
+        current = next;
+        continue;
+      }
+
+      const buf = decompressBody(res.body, res.headers['content-encoding']);
+      return {
+        status: res.status,
+        text: binary ? '' : buf.toString('utf8'),
+        buffer: binary ? buf : null,
+        headers: res.headers,
+        url: current,
+      };
+    }
+    throw errWith('重定向次数过多', 'EREDIRECT');
+  };
+
+  return run().finally(() => agent.destroy());
+}
+
+/**
  * 带 Cookie 的 fetch 封装：支持自动重定向、超时、编码。
  * 注意：不自动解压以外的额外处理，返回原始文本。
  * opts.proxy 传代理地址时改走代理隧道（源 B 出口被挡时用）。
@@ -449,8 +580,15 @@ export async function httpRequest(url, opts = {}) {
     }, viaProxy);
   }
 
+  const host = hostOfUrl(url);
+  // 已经被确认会掐断 TLS 1.3 的主机：直接用 TLS 1.2 发，不再每回都撞一次
+  if (host && TLS12_HOSTS.has(host)) {
+    return tls12Request(url, { method, headers: finalHeaders, body, jar, timeout, redirect, binary });
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
+  const retryOpts = { method, headers: finalHeaders, body, jar, timeout, redirect, binary };
   try {
     const res = await fetch(url, {
       method,
@@ -470,25 +608,40 @@ export async function httpRequest(url, opts = {}) {
     }
     return { status: res.status, text, buffer, headers: res.headers, url: res.url || url };
   } catch (err) {
-    // fetch 只会抛一句「fetch failed」，真正的原因藏在 cause 里（ENOTFOUND / EHOSTUNREACH / 证书过期…）。
-    // 这里把它带出来，面板上就能看到到底卡在哪一层，不用再去容器里猜。
+    clearTimeout(timer);
+    let failure;
     if (err?.name === 'AbortError') {
-      const e = new Error(`请求超时（${Math.round(timeout / 1000)} 秒）`);
-      e.code = 'ETIMEDOUT';
-      throw e;
+      failure = new Error(`请求超时（${Math.round(timeout / 1000)} 秒）`);
+      failure.code = 'ETIMEDOUT';
+    } else {
+      // fetch 只会抛一句「fetch failed」，真正的原因藏在 cause 里（ENOTFOUND / EHOSTUNREACH / 证书过期…）。
+      // 这里把它带出来，面板上就能看到到底卡在哪一层，不用再去容器里猜。
+      const cause = err?.cause || {};
+      // 多地址同时尝试（happy eyeballs）失败时抛的是 AggregateError，码在 errors[] 里
+      const codes = Array.isArray(cause.errors)
+        ? [...new Set(cause.errors.map((x) => String(x?.code || '').trim()).filter(Boolean))]
+        : [];
+      const code = String(cause.code || cause.errno || codes.join('/') || '').trim();
+      if (code) {
+        failure = new Error(`${err.message || 'fetch failed'}（${code}）`);
+        failure.code = code;
+      } else {
+        failure = err;
+      }
     }
-    const cause = err?.cause || {};
-    // 多地址同时尝试（happy eyeballs）失败时抛的是 AggregateError，码在 errors[] 里
-    const codes = Array.isArray(cause.errors)
-      ? [...new Set(cause.errors.map((x) => String(x?.code || '').trim()).filter(Boolean))]
-      : [];
-    const code = String(cause.code || cause.errno || codes.join('/') || '').trim();
-    if (code) {
-      const e = new Error(`${err.message || 'fetch failed'}（${code}）`);
-      e.code = code;
-      throw e;
+
+    // 对端掐断 TLS 1.3 / 握手协议不兼容：换明确锁定 TLS 1.2 的原生 https 重发一次。
+    // 浏览器遇到这种情况会自动降级，Node 的 fetch 不会，所以这里补上。
+    if (host && /^https:/i.test(url) && shouldRetryTls12(failure.code, failure.message)) {
+      try {
+        const res = await tls12Request(url, retryOpts);
+        TLS12_HOSTS.add(host);
+        return res;
+      } catch {
+        // 回退也失败就保留 fetch 的原始报错，排查信息不丢
+      }
     }
-    throw err;
+    throw failure;
   } finally {
     clearTimeout(timer);
   }
